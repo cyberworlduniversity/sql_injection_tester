@@ -62,7 +62,9 @@ class ScannerIntegrationTests(unittest.TestCase):
         cls.thread.join(timeout=2)
 
     def scanner(self, **kwargs):
-        return Scanner(delay=0, allow_private_targets=True, max_requests=80, **kwargs)
+        options = {"delay": 0, "allow_private_targets": True, "max_requests": 80}
+        options.update(kwargs)
+        return Scanner(**options)
 
     def test_scans_query_parameters_and_reports_sql_error(self):
         report = self.scanner().scan(self.base + "/search?q=hello")
