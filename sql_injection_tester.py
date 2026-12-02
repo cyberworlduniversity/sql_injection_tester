@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Conservative SQL injection indicator scanner for explicitly authorized targets.
 
-This scanner uses non-destructive error and boolean-differential probes only.
-It does not enumerate databases, extract records, modify data, or use time/OOB payloads.
+The scanner uses non-destructive quote-error and boolean-differential probes.
+It does not extract data, enumerate databases, modify records, or use time/OOB probes.
 """
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import socket
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -18,14 +20,19 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
-from colorama import Fore, Style, init
+from colorama import Fore, init
 
 init(autoreset=True)
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 USER_AGENT = f"CWU-SQLi-Tester/{VERSION} (authorized-security-testing)"
 TIMEOUT_SECONDS = 10
-MAX_RESPONSE_CHARS = 1_000_000
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_CHARS = MAX_RESPONSE_BYTES
+MAX_URL_LENGTH = 2048
+MAX_FORMS = 20
+MAX_FIELDS_PER_FORM = 50
+MAX_QUERY_PARAMETERS = 20
 
 # Deliberately excludes destructive, stacked-query, UNION extraction, time-delay,
 # out-of-band, and data-enumeration payloads.
@@ -80,8 +87,15 @@ class ScanReport:
 
 
 class Scanner:
-    def __init__(self, delay: float = 0.3, timeout: float = TIMEOUT_SECONDS,
-                 verify_tls: bool = True, max_requests: int = 250):
+    def __init__(
+        self,
+        delay: float = 0.3,
+        timeout: float = TIMEOUT_SECONDS,
+        verify_tls: bool = True,
+        max_requests: int = 250,
+        allow_private_targets: bool = False,
+        allow_post: bool = False,
+    ):
         if delay < 0 or delay > 10:
             raise ValueError("delay must be between 0 and 10 seconds")
         if timeout < 1 or timeout > 60:
@@ -92,6 +106,8 @@ class Scanner:
         self.timeout = timeout
         self.verify_tls = verify_tls
         self.max_requests = max_requests
+        self.allow_private_targets = allow_private_targets
+        self.allow_post = allow_post
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
         self.requests_sent = 0
@@ -99,46 +115,113 @@ class Scanner:
         self.findings: list[Finding] = []
         self.parameters_tested = 0
         self._origin = ""
+        self._request_limit_reported = False
 
     @staticmethod
-    def validate_url(url: str) -> str:
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+    def validate_url(url: str, allow_private: bool = False) -> str:
+        if not isinstance(url, str) or not url or len(url) > MAX_URL_LENGTH:
+            raise ValueError(f"Target URL must be non-empty and no longer than {MAX_URL_LENGTH} characters")
+        if any(ch.isspace() for ch in url):
+            raise ValueError("URL must not contain whitespace")
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError as exc:
+            raise ValueError("Target URL contains an invalid host or port") from exc
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
             raise ValueError("Target must be a valid http:// or https:// URL")
         if parts.username or parts.password:
             raise ValueError("Credentials embedded in URLs are not supported")
-        if any(ch.isspace() for ch in url):
-            raise ValueError("URL must not contain whitespace")
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("Target port is outside the valid range")
+
+        if not allow_private:
+            try:
+                try:
+                    addresses = {ipaddress.ip_address(parts.hostname)}
+                except ValueError:
+                    resolved = socket.getaddrinfo(
+                        parts.hostname,
+                        port or (443 if parts.scheme.lower() == "https" else 80),
+                        type=socket.SOCK_STREAM,
+                    )
+                    addresses = {ipaddress.ip_address(item[4][0]) for item in resolved}
+            except (OSError, ValueError) as exc:
+                raise ValueError("Target hostname could not be resolved to a valid IP address") from exc
+            if not addresses:
+                raise ValueError("Target hostname did not resolve")
+            if any(not address.is_global for address in addresses):
+                raise ValueError(
+                    "Private, loopback, link-local, and reserved targets are blocked. "
+                    "Use --allow-private-targets only for an authorized local lab."
+                )
         return url
 
-    def _same_origin(self, url: str) -> bool:
-        p = urlsplit(url)
-        return (p.scheme, p.hostname, p.port) == self._origin_tuple
+    @staticmethod
+    def _origin_parts(url: str):
+        parts = urlsplit(url)
+        default_port = 443 if parts.scheme.lower() == "https" else 80
+        return parts.scheme.lower(), (parts.hostname or "").lower(), parts.port or default_port
 
-    @property
-    def _origin_tuple(self):
-        p = urlsplit(self._origin)
-        return p.scheme, p.hostname, p.port
+    def _same_origin(self, url: str) -> bool:
+        try:
+            return self._origin_parts(url) == self._origin_parts(self._origin)
+        except ValueError:
+            return False
 
     def _request(self, method: str, url: str, **kwargs):
         if self.requests_sent >= self.max_requests:
-            self.errors.append("Request limit reached; remaining checks were skipped.")
+            if not self._request_limit_reported:
+                self.errors.append("Request limit reached; remaining checks were skipped.")
+                self._request_limit_reported = True
             return None
         if not self._same_origin(url):
-            self.errors.append(f"Skipped cross-origin form action: {url}")
+            self.errors.append("Skipped a cross-origin request.")
             return None
+        try:
+            self.validate_url(url, allow_private=self.allow_private_targets)
+        except ValueError as exc:
+            self.errors.append(f"Skipped unsafe target: {exc}")
+            return None
+
         if self.requests_sent and self.delay:
             time.sleep(self.delay)
+        response = None
         try:
             self.requests_sent += 1
             response = self.session.request(
-                method, url, timeout=self.timeout, allow_redirects=True,
-                verify=self.verify_tls, **kwargs
+                method,
+                url,
+                timeout=(min(5.0, self.timeout), self.timeout),
+                allow_redirects=False,
+                verify=self.verify_tls,
+                stream=True,
+                **kwargs,
             )
-            if len(response.text) > MAX_RESPONSE_CHARS:
-                response._content = response.content[:MAX_RESPONSE_CHARS]
+            if 300 <= response.status_code < 400:
+                self.errors.append(f"{method} {url}: redirect was not followed.")
+                response.close()
+                return None
+
+            # Bound memory use even when a server returns an unexpectedly large page.
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                remaining = MAX_RESPONSE_BYTES - total
+                chunks.append(chunk[:remaining])
+                total += min(len(chunk), remaining)
+                if total >= MAX_RESPONSE_BYTES:
+                    self.errors.append(f"{method} {url}: response body truncated at 2 MiB.")
+                    break
+            response._content = b"".join(chunks)
+            response._content_consumed = True
+            response.close()
             return response
         except requests.RequestException as exc:
+            if response is not None:
+                response.close()
             self.errors.append(f"{method} {url}: {type(exc).__name__}: {exc}")
             return None
 
@@ -174,10 +257,10 @@ class Scanner:
         false_similarity = self._similarity(baseline.text, false_response.text)
         pair_difference = self._similarity(true_response.text, false_response.text)
         status_diff = true_response.status_code != false_response.status_code
-        # Conservative heuristic: true condition resembles baseline; false condition
-        # produces a clearly different response. This is an indicator, not proof.
         if (true_similarity >= 0.90 and false_similarity <= 0.75
-                and pair_difference <= 0.80) or (status_diff and true_similarity >= 0.90):
+                and pair_difference <= 0.80) or (
+                    status_diff and true_similarity >= 0.90 and false_similarity <= 0.75
+                ):
             self.findings.append(Finding(
                 location, parameter, "Boolean response differential", "medium",
                 f"True/false probe responses differ (baseline↔true={true_similarity:.2f}, "
@@ -195,6 +278,9 @@ class Scanner:
     def _scan_query_parameters(self, target: str):
         parts = urlsplit(target)
         pairs = parse_qsl(parts.query, keep_blank_values=True)
+        if len(pairs) > MAX_QUERY_PARAMETERS:
+            self.errors.append(f"Query parameter limit reached; testing first {MAX_QUERY_PARAMETERS}.")
+            pairs = pairs[:MAX_QUERY_PARAMETERS]
         if not pairs:
             return
         print(Fore.BLUE + "[*] Testing URL query parameters")
@@ -227,19 +313,29 @@ class Scanner:
         if page is None:
             return 0
         soup = BeautifulSoup(page.text, "html.parser")
-        forms = soup.find_all("form")
-        print(Fore.BLUE + f"[*] Found {len(forms)} form(s)")
+        all_forms = soup.find_all("form")
+        if len(all_forms) > MAX_FORMS:
+            self.errors.append(f"Form limit reached; scanning first {MAX_FORMS} forms.")
+        forms = all_forms[:MAX_FORMS]
+        print(Fore.BLUE + f"[*] Found {len(forms)} form(s) within scan limit")
         for form_index, form in enumerate(forms, start=1):
             action = urljoin(page.url, form.get("action") or page.url)
             if not self._same_origin(action):
-                self.errors.append(f"Form {form_index}: skipped cross-origin action")
+                self.errors.append(f"Form {form_index}: skipped cross-origin action.")
                 continue
             method = (form.get("method") or "get").lower()
             if method not in ("get", "post"):
-                self.errors.append(f"Form {form_index}: unsupported method {method}")
+                self.errors.append(f"Form {form_index}: unsupported method {method}.")
                 continue
+            if method == "post" and not self.allow_post:
+                self.errors.append(f"Form {form_index}: POST skipped; pass --allow-post only for a safe test form.")
+                continue
+
+            tags = form.find_all(["input", "textarea", "select"])
+            if len(tags) > MAX_FIELDS_PER_FORM:
+                self.errors.append(f"Form {form_index}: field limit reached; using first {MAX_FIELDS_PER_FORM}.")
             fields = []
-            for tag in form.find_all(["input", "textarea", "select"]):
+            for tag in tags[:MAX_FIELDS_PER_FORM]:
                 if not tag.get("name") or tag.has_attr("disabled"):
                     continue
                 if tag.name == "input":
@@ -253,10 +349,11 @@ class Scanner:
                     else:
                         fields.append((tag["name"], tag.get("value", ""), True))
                 elif tag.name == "textarea":
-                    fields.append((tag["name"], tag.text))
+                    fields.append((tag["name"], tag.text, True))
                 else:
                     selected = tag.find("option", selected=True) or tag.find("option")
                     fields.append((tag["name"], selected.get("value", selected.text) if selected else ""))
+
             testable = [f for f in fields if len(f) == 3 and f[2] is True]
             for field in testable:
                 name, original, _ = field
@@ -282,7 +379,7 @@ class Scanner:
         return len(forms)
 
     def scan(self, target: str) -> ScanReport:
-        target = self.validate_url(target)
+        target = self.validate_url(target, allow_private=self.allow_private_targets)
         self._origin = target
         started = datetime.now(timezone.utc).isoformat()
         print(Fore.CYAN + f"[*] SQL Injection Tester {VERSION}")
@@ -310,10 +407,14 @@ def build_parser():
     parser.add_argument("url", help="Target URL you own or have written permission to test")
     parser.add_argument("--authorized", action="store_true",
                         help="Confirm you own the target or have explicit written permission")
+    parser.add_argument("--allow-private-targets", action="store_true",
+                        help="Allow private/loopback targets for an authorized local lab only")
+    parser.add_argument("--allow-post", action="store_true",
+                        help="Allow POST form testing; use only with a safe, dedicated test form")
     parser.add_argument("--delay", type=float, default=0.3,
                         help="Delay between requests in seconds (0-10; default: 0.3)")
     parser.add_argument("--timeout", type=float, default=10,
-                        help="Per-request timeout in seconds (1-60; default: 10)")
+                        help="Per-request read timeout in seconds (1-60; default: 10)")
     parser.add_argument("--max-requests", type=int, default=250,
                         help="Maximum HTTP requests per scan (1-2000; default: 250)")
     parser.add_argument("--insecure", action="store_true",
@@ -328,7 +429,14 @@ def main(argv=None) -> int:
     if not args.authorized:
         parser.error("Refusing to scan without --authorized confirmation")
     try:
-        scanner = Scanner(args.delay, args.timeout, not args.insecure, args.max_requests)
+        scanner = Scanner(
+            delay=args.delay,
+            timeout=args.timeout,
+            verify_tls=not args.insecure,
+            max_requests=args.max_requests,
+            allow_private_targets=args.allow_private_targets,
+            allow_post=args.allow_post,
+        )
         report = scanner.scan(args.url)
     except (ValueError, requests.RequestException) as exc:
         print(Fore.RED + f"[ERROR] {exc}", file=sys.stderr)
@@ -344,9 +452,13 @@ def main(argv=None) -> int:
         print(Fore.YELLOW + f"[!] {len(report.errors)} request/scan issue(s); see JSON report.")
     print(f"[*] Requests: {report.requests_sent} | Parameters tested: {report.parameters_tested}")
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as handle:
-            json.dump(asdict(report), handle, indent=2, ensure_ascii=False)
-        print(Fore.CYAN + f"[*] Report saved: {args.output}")
+        try:
+            with open(args.output, "w", encoding="utf-8") as handle:
+                json.dump(asdict(report), handle, indent=2, ensure_ascii=False)
+            print(Fore.CYAN + f"[*] Report saved: {args.output}")
+        except OSError as exc:
+            print(Fore.RED + f"[ERROR] Could not write report: {exc}", file=sys.stderr)
+            return 2
     return 1 if report.findings else 0
 
 
