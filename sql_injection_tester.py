@@ -1,282 +1,354 @@
 #!/usr/bin/env python3
-"""
-SQL Injection Tester Tool 🧪
-Author: hemanathan115
-GitHub: https://github.com/hemanathan115
-Description: Tests web forms for SQL injection vulnerabilities using common payloads.
-"""
+"""Conservative SQL injection indicator scanner for explicitly authorized targets.
 
-import requests
+This scanner uses non-destructive error and boolean-differential probes only.
+It does not enumerate databases, extract records, modify data, or use time/OOB payloads.
+"""
+from __future__ import annotations
+
 import argparse
+import json
 import sys
 import time
-from urllib.parse import urljoin, urlparse
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+import requests
 from bs4 import BeautifulSoup
 from colorama import Fore, Style, init
 
 init(autoreset=True)
 
-# ─────────────────────────────────────────────
-# Common SQL Injection Payloads
-# ─────────────────────────────────────────────
-PAYLOADS = [
-    # Classic
-    "'",
-    "''",
-    "' OR '1'='1",
-    "' OR '1'='1' --",
-    "' OR '1'='1' /*",
-    "' OR 1=1 --",
-    "' OR 1=1#",
-    "admin' --",
-    "admin'/*",
-    "' OR 'x'='x",
+VERSION = "2.0.0"
+USER_AGENT = f"CWU-SQLi-Tester/{VERSION} (authorized-security-testing)"
+TIMEOUT_SECONDS = 10
+MAX_RESPONSE_CHARS = 1_000_000
 
-    # Boolean-based
-    "1 AND 1=1",
-    "1 AND 1=2",
-    "1' AND '1'='1",
-    "1' AND '1'='2",
-
-    # Time-based (MySQL)
-    "'; WAITFOR DELAY '0:0:5' --",
-    "1; SELECT SLEEP(5)--",
-    "' OR SLEEP(5) --",
-
-    # UNION-based
-    "' UNION SELECT NULL --",
-    "' UNION SELECT NULL, NULL --",
-    "' UNION SELECT NULL, NULL, NULL --",
-
-    # Error-based
-    "' AND EXTRACTVALUE(1, CONCAT(0x7e, VERSION())) --",
-    "' AND (SELECT * FROM (SELECT COUNT(*),CONCAT(VERSION(),FLOOR(RAND(0)*2))x FROM information_schema.tables GROUP BY x)a) --",
-
-    # Generic
-    "\" OR \"\"=\"",
-    "OR 1=1",
-    "1' ORDER BY 1--",
-    "1' ORDER BY 2--",
-    "1' ORDER BY 3--",
-]
-
-# Strings that hint at SQL error responses
-ERROR_SIGNATURES = [
-    "sql syntax",
+# Deliberately excludes destructive, stacked-query, UNION extraction, time-delay,
+# out-of-band, and data-enumeration payloads.
+ERROR_PROBES = ("'", '"')
+BOOLEAN_PROBES = (
+    ("' AND '1'='1", "' AND '1'='2"),
+    ('" AND "1"="1', '" AND "1"="2'),
+)
+ERROR_SIGNATURES = (
+    "you have an error in your sql syntax",
+    "warning: mysql",
     "mysql_fetch",
     "mysql_num_rows",
-    "you have an error in your sql",
+    "mysqli_sql_exception",
     "unclosed quotation mark",
     "quoted string not properly terminated",
-    "syntax error",
-    "odbc microsoft access driver",
-    "sqlstate",
+    "sqlstate[",
     "ora-",
-    "sqlite_error",
     "pg_query",
-    "postgresql",
-    "warning: mysql",
-    "invalid query",
+    "postgresql error",
+    "sqlite_error",
+    "sqliteexception",
+    "odbc sql",
+    "microsoft ole db provider for sql server",
     "sql command not properly ended",
-    "microsoft ole db provider",
-    "error in your sql",
-    "native client",
-    "jdbc",
-    "[microsoft][odbc",
-    "supplied argument is not a valid mysql",
-]
+)
 
 
-def banner():
-    print(Fore.CYAN + r"""
- ____   ___  _       ___       _           _   _
-/ ___| / _ \| |     |_ _|_ __ (_) ___  ___| |_(_) ___  _ __
-\___ \| | | | |      | || '_ \| |/ _ \/ __| __| |/ _ \| '_ \
- ___) | |_| | |___   | || | | | |  __/ (__| |_| | (_) | | | |
-|____/ \__\_\_____|  |___|_| |_|_|\___|\___|\__|_|\___/|_| |_|
-
-         ████████╗███████╗███████╗████████╗███████╗██████╗
-            ██╔══╝██╔════╝██╔════╝╚══██╔══╝██╔════╝██╔══██╗
-            ██║   █████╗  ███████╗   ██║   █████╗  ██████╔╝
-            ██║   ██╔══╝  ╚════██║   ██║   ██╔══╝  ██╔══██╗
-            ██║   ███████╗███████║   ██║   ███████╗██║  ██║
-            ╚═╝   ╚══════╝╚══════╝   ╚═╝   ╚══════╝╚═╝  ╚═╝
-
-    """ + Style.RESET_ALL)
-    print(Fore.YELLOW + "   SQL Injection Tester 🧪 | By hemanathan115 | GitHub: hemanathan115" + Style.RESET_ALL)
-    print(Fore.RED + "   ⚠️  For educational & authorized testing ONLY. Unauthorized use is illegal." + Style.RESET_ALL)
-    print("=" * 70)
+@dataclass
+class Finding:
+    location: str
+    parameter: str
+    probe_type: str
+    confidence: str
+    evidence: str
+    baseline_status: int | None
+    tested_status: int | None
 
 
-def get_forms(url, session):
-    """Extract all forms from a given URL."""
-    try:
-        response = session.get(url, timeout=10)
-        soup = BeautifulSoup(response.content, "html.parser")
-        return soup.find_all("form")
-    except Exception as e:
-        print(Fore.RED + f"[ERROR] Could not fetch page: {e}")
-        return []
+@dataclass
+class ScanReport:
+    target: str
+    started_at: str
+    finished_at: str
+    requests_sent: int
+    forms_found: int
+    parameters_tested: int
+    findings: list[dict[str, Any]]
+    errors: list[str]
+    scanner_version: str = VERSION
+    disclaimer: str = "Indicators only; manually validate findings in an authorized environment."
 
 
-def get_form_details(form):
-    """Extract form action, method, and input fields."""
-    details = {}
-    action = form.attrs.get("action", "").lower()
-    method = form.attrs.get("method", "get").lower()
-    inputs = []
+class Scanner:
+    def __init__(self, delay: float = 0.3, timeout: float = TIMEOUT_SECONDS,
+                 verify_tls: bool = True, max_requests: int = 250):
+        if delay < 0 or delay > 10:
+            raise ValueError("delay must be between 0 and 10 seconds")
+        if timeout < 1 or timeout > 60:
+            raise ValueError("timeout must be between 1 and 60 seconds")
+        if max_requests < 1 or max_requests > 2000:
+            raise ValueError("max_requests must be between 1 and 2000")
+        self.delay = delay
+        self.timeout = timeout
+        self.verify_tls = verify_tls
+        self.max_requests = max_requests
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": USER_AGENT})
+        self.requests_sent = 0
+        self.errors: list[str] = []
+        self.findings: list[Finding] = []
+        self.parameters_tested = 0
+        self._origin = ""
 
-    for input_tag in form.find_all("input"):
-        input_type = input_tag.attrs.get("type", "text")
-        input_name = input_tag.attrs.get("name")
-        input_value = input_tag.attrs.get("value", "")
-        if input_name:
-            inputs.append({"type": input_type, "name": input_name, "value": input_value})
+    @staticmethod
+    def validate_url(url: str) -> str:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("Target must be a valid http:// or https:// URL")
+        if parts.username or parts.password:
+            raise ValueError("Credentials embedded in URLs are not supported")
+        if any(ch.isspace() for ch in url):
+            raise ValueError("URL must not contain whitespace")
+        return url
 
-    details["action"] = action
-    details["method"] = method
-    details["inputs"] = inputs
-    return details
+    def _same_origin(self, url: str) -> bool:
+        p = urlsplit(url)
+        return (p.scheme, p.hostname, p.port) == self._origin_tuple
 
+    @property
+    def _origin_tuple(self):
+        p = urlsplit(self._origin)
+        return p.scheme, p.hostname, p.port
 
-def is_vulnerable(response_text):
-    """Check if response contains SQL error signatures."""
-    response_lower = response_text.lower()
-    for sig in ERROR_SIGNATURES:
-        if sig in response_lower:
-            return True, sig
-    return False, None
+    def _request(self, method: str, url: str, **kwargs):
+        if self.requests_sent >= self.max_requests:
+            self.errors.append("Request limit reached; remaining checks were skipped.")
+            return None
+        if not self._same_origin(url):
+            self.errors.append(f"Skipped cross-origin form action: {url}")
+            return None
+        if self.requests_sent and self.delay:
+            time.sleep(self.delay)
+        try:
+            self.requests_sent += 1
+            response = self.session.request(
+                method, url, timeout=self.timeout, allow_redirects=True,
+                verify=self.verify_tls, **kwargs
+            )
+            if len(response.text) > MAX_RESPONSE_CHARS:
+                response._content = response.content[:MAX_RESPONSE_CHARS]
+            return response
+        except requests.RequestException as exc:
+            self.errors.append(f"{method} {url}: {type(exc).__name__}: {exc}")
+            return None
 
+    @staticmethod
+    def _signature(text: str) -> str | None:
+        lower = text.lower()
+        return next((sig for sig in ERROR_SIGNATURES if sig in lower), None)
 
-def submit_form(form_details, url, payload, session):
-    """Submit the form with a given payload injected into fields."""
-    target_url = urljoin(url, form_details["action"]) if form_details["action"] else url
-    data = {}
+    @staticmethod
+    def _similarity(a: str, b: str) -> float:
+        return SequenceMatcher(None, a[:200_000], b[:200_000]).ratio()
 
-    for input_field in form_details["inputs"]:
-        if input_field["type"] in ("text", "search", "email", "password", "hidden"):
-            data[input_field["name"]] = payload
-        else:
-            data[input_field["name"]] = input_field["value"]
+    def _record_error_probe(self, location: str, parameter: str,
+                            baseline, tested, payload: str):
+        if tested is None or baseline is None:
+            return
+        sig = self._signature(tested.text)
+        baseline_sig = self._signature(baseline.text)
+        if sig and not baseline_sig:
+            self.findings.append(Finding(
+                location, parameter, "SQL error response", "medium",
+                f"SQL error signature appeared only after a quote probe: {sig}",
+                baseline.status_code, tested.status_code
+            ))
 
-    try:
-        if form_details["method"] == "post":
-            return session.post(target_url, data=data, timeout=10)
-        else:
-            return session.get(target_url, params=data, timeout=10)
-    except Exception as e:
-        print(Fore.RED + f"  [ERROR] Request failed: {e}")
-        return None
+    def _record_boolean_pair(self, location: str, parameter: str,
+                             baseline, true_response, false_response):
+        if not all((baseline, true_response, false_response)):
+            return
+        if any(self._signature(r.text) for r in (baseline, true_response, false_response)):
+            return
+        true_similarity = self._similarity(baseline.text, true_response.text)
+        false_similarity = self._similarity(baseline.text, false_response.text)
+        pair_difference = self._similarity(true_response.text, false_response.text)
+        status_diff = true_response.status_code != false_response.status_code
+        # Conservative heuristic: true condition resembles baseline; false condition
+        # produces a clearly different response. This is an indicator, not proof.
+        if (true_similarity >= 0.90 and false_similarity <= 0.75
+                and pair_difference <= 0.80) or (status_diff and true_similarity >= 0.90):
+            self.findings.append(Finding(
+                location, parameter, "Boolean response differential", "medium",
+                f"True/false probe responses differ (baseline↔true={true_similarity:.2f}, "
+                f"baseline↔false={false_similarity:.2f}, true↔false={pair_difference:.2f})",
+                baseline.status_code, false_response.status_code
+            ))
 
+    @staticmethod
+    def _eligible_input(tag) -> bool:
+        kind = (tag.get("type") or "text").lower()
+        return bool(tag.get("name")) and kind in {
+            "text", "search", "email", "password", "number", "url", "tel"
+        } and not tag.has_attr("disabled") and not tag.has_attr("readonly")
 
-def test_url_params(url, session):
-    """Test URL query parameters directly for SQL injection."""
-    parsed = urlparse(url)
-    if not parsed.query:
-        return
-
-    print(Fore.BLUE + "\n[*] Testing URL Query Parameters...")
-    from urllib.parse import parse_qs, urlencode
-
-    params = parse_qs(parsed.query, keep_blank_values=True)
-    vulnerable_params = []
-
-    for param in params:
-        for payload in PAYLOADS:
-            test_params = dict(params)
-            test_params[param] = [payload]
-            test_query = urlencode(test_params, doseq=True)
-            test_url = parsed._replace(query=test_query).geturl()
-
-            try:
-                response = session.get(test_url, timeout=10)
-                vuln, sig = is_vulnerable(response.text)
-                if vuln:
-                    print(Fore.RED + f"  [VULNERABLE] Param: '{param}' | Payload: {payload[:40]} | Signature: '{sig}'")
-                    vulnerable_params.append(param)
-                    break
-            except Exception:
-                pass
-
-    if not vulnerable_params:
-        print(Fore.GREEN + "  [SAFE] No SQL injection found in URL parameters.")
-
-
-def scan(url, delay=0.5, output_file=None):
-    """Main scan function."""
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (SQLi-Tester/1.0; Educational Tool)"
-    })
-
-    results = []
-    print(Fore.CYAN + f"\n[*] Scanning: {url}")
-    print(Fore.CYAN + f"[*] Total payloads: {len(PAYLOADS)}\n")
-
-    # Test URL parameters
-    test_url_params(url, session)
-
-    # Test forms
-    forms = get_forms(url, session)
-    print(Fore.BLUE + f"\n[*] Found {len(forms)} form(s) on the page.")
-
-    for i, form in enumerate(forms):
-        form_details = get_form_details(form)
-        print(Fore.YELLOW + f"\n[FORM {i+1}] Action: {form_details['action'] or url} | Method: {form_details['method'].upper()}")
-        print(f"  Fields: {[f['name'] for f in form_details['inputs']]}")
-
-        form_vulnerable = False
-        for payload in PAYLOADS:
-            time.sleep(delay)
-            response = submit_form(form_details, url, payload, session)
-            if response is None:
+    def _scan_query_parameters(self, target: str):
+        parts = urlsplit(target)
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        if not pairs:
+            return
+        print(Fore.BLUE + "[*] Testing URL query parameters")
+        for index, (name, value) in enumerate(pairs):
+            self.parameters_tested += 1
+            baseline = self._request("GET", target)
+            if baseline is None:
                 continue
+            for payload in ERROR_PROBES:
+                new_pairs = list(pairs)
+                new_pairs[index] = (name, value + payload)
+                probe_url = urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                        urlencode(new_pairs), parts.fragment))
+                tested = self._request("GET", probe_url)
+                self._record_error_probe("query", name, baseline, tested, payload)
+            for true_payload, false_payload in BOOLEAN_PROBES:
+                true_pairs, false_pairs = list(pairs), list(pairs)
+                true_pairs[index] = (name, value + true_payload)
+                false_pairs[index] = (name, value + false_payload)
+                true_url = urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                       urlencode(true_pairs), parts.fragment))
+                false_url = urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                        urlencode(false_pairs), parts.fragment))
+                tr = self._request("GET", true_url)
+                fr = self._request("GET", false_url)
+                self._record_boolean_pair("query", name, baseline, tr, fr)
 
-            vuln, sig = is_vulnerable(response.text)
-            if vuln:
-                msg = (f"  [VULNERABLE ⚠️ ] Payload: {payload[:50]} | "
-                       f"Signature: '{sig}' | Status: {response.status_code}")
-                print(Fore.RED + msg)
-                results.append({"form": i+1, "payload": payload, "signature": sig})
-                form_vulnerable = True
+    def _scan_forms(self, target: str):
+        page = self._request("GET", target)
+        if page is None:
+            return 0
+        soup = BeautifulSoup(page.text, "html.parser")
+        forms = soup.find_all("form")
+        print(Fore.BLUE + f"[*] Found {len(forms)} form(s)")
+        for form_index, form in enumerate(forms, start=1):
+            action = urljoin(page.url, form.get("action") or page.url)
+            if not self._same_origin(action):
+                self.errors.append(f"Form {form_index}: skipped cross-origin action")
+                continue
+            method = (form.get("method") or "get").lower()
+            if method not in ("get", "post"):
+                self.errors.append(f"Form {form_index}: unsupported method {method}")
+                continue
+            fields = []
+            for tag in form.find_all(["input", "textarea", "select"]):
+                if not tag.get("name") or tag.has_attr("disabled"):
+                    continue
+                if tag.name == "input":
+                    kind = (tag.get("type") or "text").lower()
+                    if kind in ("submit", "button", "reset", "image", "file", "checkbox", "radio"):
+                        if kind in ("checkbox", "radio") and tag.has_attr("checked"):
+                            fields.append((tag["name"], tag.get("value", "on")))
+                        continue
+                    if not self._eligible_input(tag):
+                        fields.append((tag["name"], tag.get("value", "")))
+                    else:
+                        fields.append((tag["name"], tag.get("value", ""), True))
+                elif tag.name == "textarea":
+                    fields.append((tag["name"], tag.text))
+                else:
+                    selected = tag.find("option", selected=True) or tag.find("option")
+                    fields.append((tag["name"], selected.get("value", selected.text) if selected else ""))
+            testable = [f for f in fields if len(f) == 3 and f[2] is True]
+            for field in testable:
+                name, original, _ = field
+                self.parameters_tested += 1
+                base_data = [(f[0], f[1]) for f in fields]
+                baseline = self._request(method.upper(), action,
+                                         **({"data": base_data} if method == "post" else {"params": base_data}))
+                if baseline is None:
+                    continue
+                for payload in ERROR_PROBES:
+                    probe_data = [(k, v + payload if k == name else v) for k, v in base_data]
+                    tested = self._request(method.upper(), action,
+                                           **({"data": probe_data} if method == "post" else {"params": probe_data}))
+                    self._record_error_probe(f"form:{form_index}", name, baseline, tested, payload)
+                for true_payload, false_payload in BOOLEAN_PROBES:
+                    true_data = [(k, v + true_payload if k == name else v) for k, v in base_data]
+                    false_data = [(k, v + false_payload if k == name else v) for k, v in base_data]
+                    tr = self._request(method.upper(), action,
+                                       **({"data": true_data} if method == "post" else {"params": true_data}))
+                    fr = self._request(method.upper(), action,
+                                       **({"data": false_data} if method == "post" else {"params": false_data}))
+                    self._record_boolean_pair(f"form:{form_index}", name, baseline, tr, fr)
+        return len(forms)
 
-        if not form_vulnerable:
-            print(Fore.GREEN + f"  [SAFE ✅] No SQL injection detected in Form {i+1}.")
+    def scan(self, target: str) -> ScanReport:
+        target = self.validate_url(target)
+        self._origin = target
+        started = datetime.now(timezone.utc).isoformat()
+        print(Fore.CYAN + f"[*] SQL Injection Tester {VERSION}")
+        print(Fore.CYAN + f"[*] Target: {target}")
+        print(Fore.YELLOW + "[!] Authorized, non-destructive checks only")
+        self._scan_query_parameters(target)
+        forms_found = self._scan_forms(target)
+        finished = datetime.now(timezone.utc).isoformat()
+        unique = {}
+        for finding in self.findings:
+            key = (finding.location, finding.parameter, finding.probe_type)
+            unique[key] = finding
+        self.findings = list(unique.values())
+        return ScanReport(
+            target, started, finished, self.requests_sent, forms_found,
+            self.parameters_tested, [asdict(f) for f in self.findings],
+            self.errors
+        )
 
-    # Summary
-    print("\n" + "=" * 70)
-    if results:
-        print(Fore.RED + f"[!] SCAN COMPLETE: {len(results)} vulnerability/vulnerabilities found!")
-    else:
-        print(Fore.GREEN + "[✓] SCAN COMPLETE: No SQL injection vulnerabilities detected.")
-    print("=" * 70)
 
-    if output_file:
-        import json
-        with open(output_file, "w") as f:
-            json.dump({"target": url, "vulnerabilities": results}, f, indent=2)
-        print(Fore.CYAN + f"[*] Results saved to: {output_file}")
-
-    return results
-
-
-def main():
-    banner()
+def build_parser():
     parser = argparse.ArgumentParser(
-        description="SQL Injection Tester 🧪 - Tests web forms for SQL injection vulnerabilities."
+        description="Conservative SQL injection indicator scanner for authorized targets."
     )
-    parser.add_argument("url", help="Target URL to test (e.g., http://testphp.vulnweb.com/login.php)")
-    parser.add_argument("--delay", type=float, default=0.3, help="Delay between requests in seconds (default: 0.3)")
-    parser.add_argument("--output", type=str, help="Save results to a JSON file (e.g., results.json)")
+    parser.add_argument("url", help="Target URL you own or have written permission to test")
+    parser.add_argument("--authorized", action="store_true",
+                        help="Confirm you own the target or have explicit written permission")
+    parser.add_argument("--delay", type=float, default=0.3,
+                        help="Delay between requests in seconds (0-10; default: 0.3)")
+    parser.add_argument("--timeout", type=float, default=10,
+                        help="Per-request timeout in seconds (1-60; default: 10)")
+    parser.add_argument("--max-requests", type=int, default=250,
+                        help="Maximum HTTP requests per scan (1-2000; default: 250)")
+    parser.add_argument("--insecure", action="store_true",
+                        help="Disable TLS certificate verification (not recommended)")
+    parser.add_argument("--output", help="Write full JSON report to this path")
+    return parser
 
-    args = parser.parse_args()
 
-    if not args.url.startswith(("http://", "https://")):
-        print(Fore.RED + "[ERROR] URL must start with http:// or https://")
-        sys.exit(1)
-
-    scan(args.url, delay=args.delay, output_file=args.output)
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.authorized:
+        parser.error("Refusing to scan without --authorized confirmation")
+    try:
+        scanner = Scanner(args.delay, args.timeout, not args.insecure, args.max_requests)
+        report = scanner.scan(args.url)
+    except (ValueError, requests.RequestException) as exc:
+        print(Fore.RED + f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+    if report.findings:
+        print(Fore.RED + f"[!] {len(report.findings)} possible SQL injection indicator(s)")
+        for finding in report.findings:
+            print(Fore.RED + f"  {finding['location']} / {finding['parameter']}: "
+                  f"{finding['probe_type']} ({finding['confidence']})")
+    else:
+        print(Fore.GREEN + "[+] No SQL injection indicators detected by these checks.")
+    if report.errors:
+        print(Fore.YELLOW + f"[!] {len(report.errors)} request/scan issue(s); see JSON report.")
+    print(f"[*] Requests: {report.requests_sent} | Parameters tested: {report.parameters_tested}")
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as handle:
+            json.dump(asdict(report), handle, indent=2, ensure_ascii=False)
+        print(Fore.CYAN + f"[*] Report saved: {args.output}")
+    return 1 if report.findings else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
