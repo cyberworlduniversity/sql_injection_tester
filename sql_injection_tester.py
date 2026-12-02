@@ -24,7 +24,7 @@ from colorama import Fore, init
 
 init(autoreset=True)
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 USER_AGENT = f"CWU-SQLi-Tester/{VERSION} (authorized-security-testing)"
 TIMEOUT_SECONDS = 10
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
