@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cwu-sql-injection-tester"
+version = "2.2.0"
+description = "Conservative SQL injection indicator scanner for authorized security testing"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Cyber World University" }]
+dependencies = [
+  "requests>=2.32.4,<3.0",
+  "beautifulsoup4>=4.12.3,<5.0",
+  "colorama>=0.4.6,<1.0",
+]
+
+[project.scripts]
+cwu-sqli = "sql_injection_tester:main"
+
+[tool.setuptools]
+py-modules = ["sql_injection_tester"]
